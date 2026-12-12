@@ -890,8 +890,113 @@
         return list;
       }
 
-      /* ---------------- speech + sound (all guarded) ---------------- */
-      var voiceOk = null; // null = unknown yet, false = no English voice found
+      /* ---------------- speech + sound (all guarded) ----------------
+         Word pronunciation is real recorded audio, not device TTS:
+         WeChat's built-in browser (X5 kernel) usually has no English
+         speechSynthesis voice, so TTS-only playback was silent there.
+         Primary source is Youdao's dictionary voice service (domestic
+         CDN, US pronunciation type=2, UK type=1 as retry); device TTS
+         is only the fallback when the audio cannot load.
+         Two persistent <audio> elements (words + encouragement) are
+         unlocked on the child's first tap by playing a silent clip
+         inside that gesture; after that, per-question autoplay and
+         the result-screen encouragement can play without a gesture,
+         which is what WeChat's autoplay policy requires. */
+      var voiceOk = null; // null = unknown yet, false = no English TTS voice
+      var wordAudioFailed = false; // a word clip failed to load at least once
+      var wordAudio = null; // persistent element for word pronunciation
+      var encAudio = null;  // persistent element for encouragement voice
+      var wordUnlocked = false;
+      var encUnlocked = false;
+      var speakToken = 0;
+      var audioCtx = null;
+      // 0.1s of silence; played inside the first tap to unlock audio.
+      var SILENT_CLIP = "data:audio/mpeg;base64,/+MYxAAAAANIAAAAAExBTUUzLjEwMFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV/+MYxDsAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV/+MYxHYAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV/+MYxLEAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV";
+
+      function ensureAudioEls() {
+        try {
+          if (!wordAudio) {
+            wordAudio = document.createElement("audio");
+            wordAudio.preload = "auto";
+            wordAudio.style.display = "none";
+            // If a clip starts after the TTS fallback already spoke
+            // (slow network), stop the TTS so voices don't overlap.
+            // A successful clip also clears any earlier network hint.
+            wordAudio.addEventListener("playing", function () {
+              ttsCancel();
+              if (wordAudioFailed && wordAudio.currentSrc &&
+                  wordAudio.currentSrc.indexOf("dict.youdao.com") >= 0) {
+                wordAudioFailed = false;
+                render();
+              }
+            });
+            wordAudio.addEventListener("error", function () {
+              if (wordAudio._onError) wordAudio._onError();
+            }, true);
+            document.body.appendChild(wordAudio);
+          }
+          if (!encAudio) {
+            encAudio = document.createElement("audio");
+            encAudio.preload = "auto";
+            encAudio.style.display = "none";
+            encAudio.addEventListener("play", function () { setEncPlaying(true); });
+            encAudio.addEventListener("pause", function () { setEncPlaying(false); });
+            encAudio.addEventListener("ended", function () { setEncPlaying(false); });
+            // If this WebView cannot decode the clip, the encouragement
+            // text above the button still carries the message.
+            encAudio.addEventListener("error", function () { setEncPlaying(false); }, true);
+            document.body.appendChild(encAudio);
+          }
+        } catch (e) { /* audio is best-effort; the game stays playable */ }
+      }
+      function unlockOne(el, done, markDone) {
+        if (!el || done || el._unlocking) return;
+        try {
+          if (!el.paused) { markDone(); return; } // already playing real audio
+          el._unlocking = true;
+          el._loadedSrc = null;
+          el.src = SILENT_CLIP;
+          var p = el.play();
+          if (p && typeof p.then === "function") {
+            p.then(function () {
+              markDone();
+              if (el._unlocking) {
+                el._unlocking = false;
+                try { el.pause(); } catch (e) { /* ignore */ }
+              }
+            }, function () { el._unlocking = false; });
+          } else {
+            // Old WebView without a play() promise: assume unlocked.
+            markDone();
+            setTimeout(function () {
+              if (el._unlocking) {
+                el._unlocking = false;
+                try { el.pause(); } catch (e) { /* ignore */ }
+              }
+            }, 60);
+          }
+        } catch (e) { el._unlocking = false; }
+      }
+      function unlockAudio() {
+        ensureAudioEls();
+        unlockOne(wordAudio, wordUnlocked, function () { wordUnlocked = true; });
+        unlockOne(encAudio, encUnlocked, function () { encUnlocked = true; });
+        // Warm the beep AudioContext inside the same gesture.
+        try {
+          var AC = window.AudioContext || window.webkitAudioContext;
+          if (AC) {
+            if (!audioCtx) audioCtx = new AC();
+            if (audioCtx.state === "suspended") audioCtx.resume();
+          }
+        } catch (e) { /* sound effects are decoration only */ }
+      }
+      // Any tap unlocks audio; in WeChat the bridge-ready event also
+      // grants playback, so unlock then too (autoplay without a tap).
+      document.addEventListener("touchstart", unlockAudio, false);
+      document.addEventListener("pointerdown", unlockAudio, false);
+      document.addEventListener("click", unlockAudio, false);
+      document.addEventListener("WeixinJSBridgeReady", unlockAudio, false);
+
       function pickEnglishVoice() {
         try {
           if (!("speechSynthesis" in window)) return null;
@@ -907,7 +1012,14 @@
           return null;
         } catch (e) { return null; }
       }
-      function speakWord(text) {
+      function ttsCancel() {
+        try {
+          if ("speechSynthesis" in window && typeof window.speechSynthesis.cancel === "function") {
+            window.speechSynthesis.cancel();
+          }
+        } catch (e) { /* ignore partial WebView implementations */ }
+      }
+      function speakWordTTS(text) {
         try {
           if (!("speechSynthesis" in window)) return;
           if (typeof window.speechSynthesis.speak !== "function") return;
@@ -924,12 +1036,82 @@
           // Speech is best-effort; the game stays playable without it.
         }
       }
-      function stopSpeech() {
+      function wordAudioUrl(text, type) {
+        return "https://dict.youdao.com/dictvoice?audio=" +
+          encodeURIComponent(text) + "&type=" + type;
+      }
+      var preloadedWords = {};
+      function preloadWord(text) {
         try {
-          if ("speechSynthesis" in window && typeof window.speechSynthesis.cancel === "function") {
-            window.speechSynthesis.cancel();
+          var url = wordAudioUrl(text, 2);
+          if (preloadedWords[url]) return;
+          preloadedWords[url] = true;
+          var a = new Audio();
+          a.preload = "auto";
+          a.src = url;
+        } catch (e) { /* preload is only a latency hint */ }
+      }
+      function speakWord(text) {
+        var token = ++speakToken;
+        ttsCancel();
+        ensureAudioEls();
+        if (!wordAudio) { speakWordTTS(text); return; }
+        var el = wordAudio;
+        el._unlocking = false;
+        var triedUk = false;
+        var fellBack = false;
+        function fallback(markFailed) {
+          if (fellBack || token !== speakToken) return;
+          fellBack = true;
+          if (markFailed && !wordAudioFailed) {
+            wordAudioFailed = true;
+            if (voiceOk === false) render(); // surface the network hint
           }
-        } catch (e) { /* ignore partial WebView implementations */ }
+          speakWordTTS(text);
+        }
+        function tryPlay(type) {
+          if (token !== speakToken) return;
+          try {
+            el.pause();
+            el.src = wordAudioUrl(text, type);
+            var p = el.play();
+            if (p && typeof p.catch === "function") {
+              p.catch(function (err) {
+                if (token !== speakToken) return;
+                // AbortError: a newer play/pause superseded this one.
+                if (err && err.name === "AbortError") return;
+                if (!triedUk && type === 2) { triedUk = true; tryPlay(1); return; }
+                // NotAllowedError means autoplay was blocked, not that
+                // the clip is broken; the next tap will play it.
+                fallback(!(err && err.name === "NotAllowedError"));
+              });
+            }
+          } catch (e) {
+            if (!triedUk && type === 2) { triedUk = true; tryPlay(1); }
+            else fallback(true);
+          }
+        }
+        el._onError = function () {
+          if (token !== speakToken) return;
+          if (!triedUk) { triedUk = true; tryPlay(1); }
+          else fallback(true);
+        };
+        tryPlay(2);
+        // Watchdog: a hung network must not leave the question silent.
+        // If the clip arrives after the fallback spoke, its 'playing'
+        // event cancels the TTS so the voices don't overlap.
+        setTimeout(function () {
+          if (token !== speakToken || fellBack) return;
+          if (el.paused && el.currentTime === 0 && el.readyState < 3) fallback(true);
+        }, 5000);
+      }
+      function stopSpeech() {
+        speakToken += 1;
+        ttsCancel();
+        if (wordAudio) {
+          wordAudio._onError = null;
+          try { wordAudio.pause(); } catch (e) { /* ignore */ }
+        }
       }
       function checkEnglishVoice() {
         try {
@@ -954,7 +1136,6 @@
         } catch (e) { voiceOk = false; }
       }
 
-      var audioCtx = null;
       function playNotes(notes, stepMs, type) {
         try {
           var AC = window.AudioContext || window.webkitAudioContext;
@@ -1107,7 +1288,6 @@
       var quiz = null;      // active listen / wrong-book round
       var speak = null;     // active speak round
       var resultState = null;
-      var encAudio = null;  // encouragement <audio> element on result screen
       var encTimer = null;
       var encInteracted = false;
 
@@ -1115,7 +1295,6 @@
         if (encTimer) { clearTimeout(encTimer); encTimer = null; }
         if (encAudio) {
           try { encAudio.pause(); encAudio.currentTime = 0; } catch (e) { /* ignore */ }
-          encAudio = null;
         }
       }
       function clearQuizTimers() {
@@ -1158,15 +1337,34 @@
         resultState = { result: result, encouragement: pickEncouragement(ratio), playing: false };
         encInteracted = false;
         go({ name: "result" });
+        // Load the clip now so the delayed autoplay starts instantly;
+        // the element was unlocked on the first tap, so WeChat lets
+        // it play here even though this runs from a timer.
+        ensureAudioEls();
+        try {
+          var encSrc = resultState.encouragement.audio;
+          if (encAudio && encAudio._loadedSrc !== encSrc) {
+            encAudio._loadedSrc = encSrc;
+            encAudio.src = encSrc;
+          }
+        } catch (e) { /* the replay button will retry */ }
         encTimer = setTimeout(function () {
           if (!encInteracted) playEncouragement();
         }, 850);
       }
       function playEncouragement() {
         encInteracted = true;
+        if (!resultState) return;
+        ensureAudioEls();
         if (!encAudio) return;
         stopSpeech();
         try {
+          encAudio._unlocking = false;
+          var src = resultState.encouragement.audio;
+          if (encAudio._loadedSrc !== src) {
+            encAudio._loadedSrc = src;
+            encAudio.src = src;
+          }
           encAudio.currentTime = 0;
           var p = encAudio.play();
           if (p && typeof p.catch === "function") {
@@ -1259,8 +1457,8 @@
               : "太棒啦，现在没有错题！") + "</span></span>" +
             '<span aria-hidden="true" class="chev" style="color:#fff">›</span></button>' +
           '<footer class="home-foot">';
-        if (voiceOk === false) {
-          html += '<p class="warn">这台设备没找到英文语音，发音可能读不出来。请家长在系统设置里装一个英文语音包再试。</p>';
+        if (voiceOk === false && wordAudioFailed) {
+          html += '<p class="warn">单词发音没加载出来，可能是网络不太好。检查一下网络，再点大喇叭试一次。</p>';
         }
         if (!storageOk) {
           html += '<p class="warn">这台设备现在存不了进度，这次照样能玩，但关掉再打开会重新开始。想保存进度，可以点右上角 ··· 用浏览器打开。</p>';
@@ -1336,8 +1534,8 @@
           "</div>" +
           '<button type="button" class="start-btn" data-action="start-listen"' +
             (pool.length < 4 ? " disabled" : "") + ">▶ 开始闯关（" + count + " 题）</button>";
-        if (voiceOk === false) {
-          html += '<p class="warn">没找到英文语音，发音可能读不出来，请家长检查系统语音设置。</p>';
+        if (voiceOk === false && wordAudioFailed) {
+          html += '<p class="warn">单词发音没加载出来，可能是网络不太好。检查一下网络，再点大喇叭试一次。</p>';
         }
         html += "</section>" +
           '<section class="mode-grid">' +
@@ -1370,6 +1568,11 @@
         if (!quiz) return;
         var q = quiz.questions[quiz.idx];
         if (!q) return;
+        // Warm the clip cache during the settle delay (and the next
+        // question's) so the pronunciation starts without a wait.
+        preloadWord(q.target.en);
+        var next = quiz.questions[quiz.idx + 1];
+        if (next) preloadWord(next.target.en);
         quiz.timers.push(setTimeout(function () { speakWord(q.target.en); }, 420));
       }
       function quizHTML() {
@@ -1395,8 +1598,8 @@
             '<button type="button" class="speaker-btn' + (quiz.phase === "ask" ? " mz-speaker-pulse" : "") +
               '" data-action="speak-current" aria-label="听发音，再听一次">🔊</button>' +
             '<p class="speaker-hint">' + hint + "</p>";
-        if (voiceOk === false) {
-          html += '<p class="voice-warn">没找到英文语音，可能听不到声音，请家长检查系统设置</p>';
+        if (voiceOk === false && wordAudioFailed) {
+          html += '<p class="voice-warn">发音没加载出来，检查一下网络，点大喇叭再试一次</p>';
         }
         if (quiz.phase === "correct") html += starBurst();
         html += "</div>" +
@@ -1510,8 +1713,8 @@
             '<span class="small">大声说出英文，再点卡片看答案</span></span>';
         }
         html += "</button>";
-        if (voiceOk === false) {
-          html += '<p class="voice-warn" style="margin-top:0.75rem">没找到英文语音，可能听不到声音，请家长检查系统设置</p>';
+        if (voiceOk === false && wordAudioFailed) {
+          html += '<p class="voice-warn" style="margin-top:0.75rem">发音没加载出来，检查一下网络，点卡片再试一次</p>';
         }
         html += "</div>" +
           '<div class="grade-row">' +
@@ -1601,7 +1804,6 @@
         html += '<div class="enc-zone"><p class="enc-text">“' + esc(enc.text) + '”</p>' +
             '<button type="button" id="enc-btn" class="enc-btn" data-action="play-enc" aria-label="再听一次鼓励语音">' +
               (resultState.playing ? "🔊 大马泽正在鼓励你…" : "🔊 再听一次鼓励") + "</button>" +
-            '<audio id="enc-audio" src="' + enc.audio + '" preload="auto"></audio>' +
           "</div></div>" +
           '<section aria-label="本局成绩" class="result-stats ' + (isSpeak ? "c2" : "c3") + '">' +
             '<div class="result-stat"><div class="e">' + (isSpeak ? "😊" : "✅") + '</div>' +
@@ -1635,14 +1837,11 @@
         return html;
       }
       function bindResultAudio() {
-        encAudio = document.getElementById("enc-audio");
-        if (!encAudio) return;
-        encAudio.addEventListener("play", function () { setEncPlaying(true); });
-        encAudio.addEventListener("pause", function () { setEncPlaying(false); });
-        encAudio.addEventListener("ended", function () { setEncPlaying(false); });
-        // If this WebView cannot decode the clip, the encouragement
-        // text above the button still carries the message.
-        encAudio.addEventListener("error", function () { setEncPlaying(false); });
+        // Playback uses the persistent encouragement element (created
+        // and unlocked long before the result screen), not an element
+        // in this markup — a fresh element here would still be locked
+        // by WeChat's autoplay policy.
+        ensureAudioEls();
       }
 
       /* ---------------- actions ---------------- */
@@ -1661,6 +1860,7 @@
         }
       });
       function handleAction(action, el) {
+        unlockAudio(); // every tap is a chance to unlock audio in-gesture
         if (action === "reload") { window.location.reload(); return; }
         if (action === "go-home") { confirmReset = false; go({ name: "home" }); return; }
         if (action === "open-season") {
@@ -1801,6 +2001,7 @@
       }
 
       /* ---------------- boot ---------------- */
+      ensureAudioEls();
       try {
         render();
       } catch (e) {
